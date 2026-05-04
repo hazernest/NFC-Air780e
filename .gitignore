@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# Arduino build artifacts
+build/
+*.bin
+*.elf
+*.map
+
+# VS Code
+.vscode/
+
+# OS
+Thumbs.db
+.DS_Store

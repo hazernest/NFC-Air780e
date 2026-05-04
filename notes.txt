@@ -1,0 +1,183 @@
+================================================================================
+PROJECT: Kuya-Gen — ESP32 NodeMCU-32S + Elechouse NFC Module v3 (PN532)
+UPDATED: May 5, 2026
+================================================================================
+
+HARDWARE
+--------
+- Board       : NodeMCU ESP32-S (38-pin)
+- NFC Module  : Elechouse NFC Module v3 (PN532 chip)
+- NFC Protocol: I2C
+- LEDs        : GPIO2 (LED1), GPIO4 (LED2)
+- Serial      : COM10 — Silicon Labs CP210x USB to UART Bridge
+
+WIRING
+------
+  NFC Module    ->  ESP32
+  SDA           ->  GPIO21
+  SCL           ->  GPIO22
+  VCC           ->  3.3V
+  GND           ->  GND
+
+  NFC DIP Switch for I2C mode:
+    SW1 = OFF (0)
+    SW2 = ON  (1)
+
+LIBRARIES USED
+--------------
+- Adafruit PN532  (install via Arduino Library Manager)
+  Provides: PN532_I2C.h, PN532.h
+- Wire.h (built-in ESP32 Arduino core)
+- esp_task_wdt.h (built-in ESP32 Arduino core)
+
+================================================================================
+TROUBLESHOOTING LOG
+================================================================================
+
+ISSUE 1: Watchdog reset — TG1WDT_SYS_RESET on I2C scan
+---------------------------------------------------------
+Symptom : Board reset loop, scanner never completes
+Cause   : Wire.beginTransmission() hung on addresses with no pullups,
+          blocking CPU long enough to trigger Task Watchdog Timer
+Fix     : - Added Wire.setTimeOut(50) — 50ms per transaction limit
+          - Added esp_task_wdt_deinit() — disables watchdog entirely
+          - Added delay(1) between scan addresses to yield to FreeRTOS
+
+ISSUE 2: Could not upload sketch to COM10
+-----------------------------------------
+Symptom : Upload failed / port not responding
+Cause   : ESP32 not entering bootloader automatically
+Fix     : Hold BOOT button, press+release RESET, release BOOT, then upload
+          Also confirmed board selection: Tools > Board > ESP32S3 Dev Module
+
+ISSUE 3: "Didn't find PN53x board" + reset loop (NfcAdapter version)
+---------------------------------------------------------------------
+Symptom : Serial prints "Didn't find PN53x board" then resets immediately
+Cause   : NfcAdapter::begin() calls while(1) when PN532 not found,
+          which triggers watchdog reset
+Fix     : Removed NfcAdapter entirely
+          Switched to direct PN532 library (Adafruit)
+          Used nfc.getFirmwareVersion() in a safe retry loop with delay(2000)
+          This prevents watchdog reset while still waiting for the module
+
+ISSUE 4: Wrong GPIO pins (original online code)
+-----------------------------------------------
+Symptom : N/A (caught before flashing)
+Cause   : Original code used ledpin1=5, ledpin2=6
+          GPIO6 is connected to internal SPI flash on ESP32 — using it crashes
+Fix     : Changed to GPIO2 (LED1) and GPIO4 (LED2)
+
+ISSUE 5: Tag UID format mismatch
+---------------------------------
+Symptom : Tags scanned but no LED response
+Cause   : NfcAdapter returns "FA 5F 99 1A" (with spaces),
+          but direct PN532 + String(uid[i], HEX) produces "FA5F991A" (no spaces)
+Fix     : Updated tagId1/tagId2 strings to no-space uppercase hex format
+
+ISSUE 6: Air780E causes flash read error + reset loop
+------------------------------------------------------
+Symptom : "flash read err, 988" + TG0WDT_SYS_RESET when Air780E connected
+Cause   : Air780E (4G LTE) draws up to 2A peak during cellular registration.
+          ESP32 USB 5V rail (~500mA) collapses under this load.
+          Voltage brownout causes ESP32 flash read failure → crash loop.
+Fix     : Power Air780E from a dedicated 5V 2A power supply
+          Share GND between ESP32 and Air780E (required for UART comms)
+          Do NOT power Air780E from ESP32 3.3V or USB 5V pins
+
+ISSUE 7: Air780E LTE|RX responses are always empty
+----------------------------------------------------
+Symptom : Every LTE|RX| line is blank even though no error is shown
+Cause   : sendAT() was the only reader — unsolicited output from Air780E
+          (startup banner, +CGREG, RDY, APP RDY) was discarded between calls.
+          Also, sendTagEvent() ran unconditionally even if LTE init failed,
+          flooding the module with AT commands before it was ready.
+          lteReady flag was scoped as a local variable in setup() so the
+          guard in sendTagEvent() never saw the correct value.
+Fix     : - Added lteReady as a global bool, set by initAir780E() in setup()
+          - sendTagEvent() returns immediately with LTE|ERROR if !lteReady
+          - Added readAir780E() function — called every loop iteration,
+            buffers Serial2 byte-by-byte and emits LTE|RX| per full line
+          - This captures all unsolicited Air780E output in real time
+          - AT+HTTPINIT result is now checked; aborts HTTP sequence on failure
+          - +HTTPACTION response parsed for real HTTP status code;
+            LTE|SENT now includes code e.g. LTE|SENT|FA5F991A|200
+            LTE|ERROR emitted on non-2xx or no response
+
+================================================================================
+CURRENT WORKING STATE
+================================================================================
+
+Code file : code/code.ino
+Status    : WORKING — NFC reads tags, Air780E HTTP POST on tag scan
+
+Working flow:
+  1. Wire.begin(21, 22) initializes I2C
+  2. nfc.begin() + getFirmwareVersion() retries until PN532 responds
+  3. nfc.SAMConfig() arms the reader
+  4. initAir780E() checks SIM, network registration, APN, IP — sets lteReady
+  5. loop() calls readAir780E() each iteration to forward unsolicited output
+  6. readPassiveTargetID() with 500ms timeout detects tags
+  7. UID assembled as uppercase hex string (e.g. "E0E7315F")
+  8. sendTagEvent() guards on lteReady, does AT+HTTPINIT → HTTPDATA → HTTPACTION
+  9. +HTTPACTION response parsed for real HTTP status code
+ 10. LED toggles on tagId1/tagId2 match
+
+Serial protocol (pipe-delimited, 115200 baud):
+  ESP32 → PC:
+    NFC|TAG|<uid>              — tag scanned
+    NFC|FOUND|PN532|<ver>      — NFC module detected at boot
+    LTE|TX|<cmd>               — AT command sent to Air780E
+    LTE|RX|<resp>              — response from Air780E (solicited or unsolicited)
+    LTE|INIT                   — LTE init starting
+    LTE|SIM|OK                 — SIM card ready
+    LTE|NET|<status>           — network registration status
+    LTE|IP|<addr>              — assigned IP address
+    LTE|READY                  — LTE fully initialized
+    LTE|SENDING|<uid>          — HTTP POST starting
+    LTE|SENT|<uid>|<httpcode>  — HTTP POST confirmed (e.g. 200)
+    LTE|ERROR|<msg>            — any LTE/HTTP failure
+    LED|<1|2>|<ON|OFF>         — LED state change
+    LOG|<msg>                  — general log message
+
+  PC → ESP32:
+    PING                       — ESP32 replies LOG|PONG
+    AT|<command>               — forwarded to Air780E via Serial2
+    LED|<1|2>|<ON|OFF|TOGGLE>  — control LED directly
+
+Python monitor: monitor.py
+  - Tkinter dark UI (Catppuccin theme)
+  - NFC Events panel (green), LTE/AT Console (yellow), System Log
+  - Quick buttons: Ping, AT, Signal, Network, IP, LED 1 toggle, LED 2 toggle
+  - All RX/TX mirrored to terminal stdout as [RX]/[TX]/[LOG]
+  - Parses all protocol prefixes; LED dot indicators reflect hardware state
+  - LTE status dot + IP label updated in real time
+  - Run: python monitor.py
+
+================================================================================
+AIR780E WIRING REFERENCE
+================================================================================
+
+  Air780E TX  ->  ESP32 GPIO18 (Serial2 RX)
+  Air780E RX  ->  ESP32 GPIO19 (Serial2 TX)
+  Air780E GND ->  ESP32 GND  (shared ground — required)
+  Air780E VCC ->  External 5V 2A supply (NEVER from ESP32)
+
+Expected startup output (visible in monitor LTE panel):
+  LTE|RX|RDY           — module booted
+  LTE|RX|APP RDY       — firmware ready
+  LTE|RX|+CPIN: READY  — SIM readable
+  LTE|RX|+CGREG: 0,1   — registered on network
+
+If LTE|RX is silent after boot:
+  1. Check external 5V 2A supply is connected and on
+  2. Verify TX/RX not swapped (Air780E TX → GPIO18, not GPIO19)
+  3. Confirm shared GND between ESP32 and Air780E
+  4. Wait 5–10s after power-on before judging — module takes time to boot
+
+TODO:
+  [ ] Confirm Air780E AT command set (EC618 based)
+  [ ] Test UART communication between ESP32 and Air780E
+  [ ] Implement AT+CMGS (SMS) or AT+HTTPPARA (HTTP POST)
+  [ ] Combine with NFC reader code
+
+================================================================================
